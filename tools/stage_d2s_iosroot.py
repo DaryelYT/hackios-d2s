@@ -165,13 +165,15 @@ os.chmod(kb_file, 0o600)
 
 print("=== 7. sweet-root-tweaks Uygulanıyor (Setup/SpringBoard ayarları) ===")
 subprocess.check_call([
-    sys.executable, str(SCRIPT_DIR / "sweet-root-tweaks.py"), str(root_mnt)
+    sys.executable, str(SCRIPT_DIR / "sweet-root-tweaks.py"), str(root_mnt),
+    "--d2s-cache-cleanup"
 ])
 
 print("=== 8. Doğrulama Kontrolleri ===")
 assert (root_mnt / "sbin/launchd").is_file(), "launchd eksik!"
 assert (root_mnt / "System/Library/CoreServices/SpringBoard.app/SpringBoard").is_file(), "SpringBoard eksik!"
 assert (root_mnt / "System/Library/Caches/com.apple.dyld/dyld_shared_cache_arm64").is_file(), "dyld_shared_cache eksik!"
+assert (root_mnt / "usr/local/libexec/d2s-cache-cleanup.sh").is_file(), "D2S cache cleanup script missing!"
 
 subprocess.run(["df", "-h", str(root_mnt)])
 print("\n=== BAŞARIYLA TAMAMLANDI: ios16-root.sparseimage hazır! ===")

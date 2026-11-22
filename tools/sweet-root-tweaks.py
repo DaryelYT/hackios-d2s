@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Apply the SWEET bring-up changes to an iOS root made by tools/mkiosroot.sh.
 
-  sudo sweet-root-tweaks.py MOUNTED_ROOT
+  sudo sweet-root-tweaks.py MOUNTED_ROOT [--d2s-cache-cleanup]
 
 MOUNTED_ROOT is the HFS+ image mounted read-write (Linux: run
 `fsck.hfsplus -fy` on the image, then `mount -t hfsplus -o loop,force`).
@@ -26,6 +26,8 @@ screen (image versions v8-v14 in NOTES.md):
   activation      mobileactivationd data ark seeded; the actual Activated state
                   comes from its Hactivation branch, selected by the /chosen
                   security-status properties in tools/mkadt.py
+  --d2s-cache-cleanup installs a D2S-only launchd job that removes regenerable
+                  app caches only when free space falls below 1 GiB
 """
 import glob, os, plistlib, shutil, sys
 
@@ -54,7 +56,7 @@ def merge_pref(root, name, values):
     print('pref', name, sorted(values))
 
 
-def launchd(root):
+def launchd(root, d2s_cache_cleanup=False):
     path = os.path.join(root, 'System/Library/xpc/launchd.plist')
     st = os.stat(path)
     plist = load(path)
@@ -67,8 +69,37 @@ def launchd(root):
     removed = [k for k, j in jobs.items() if j.get('Label') == 'com.apple.CommCenter']
     for k in removed:
         del jobs[k]
+    if d2s_cache_cleanup:
+        cache_cleanup(root, jobs)
     save(path, plist, st.st_uid, st.st_gid, st.st_mode & 0o7777)
     print(f'launchd.plist: {renamed} _PanicOnCrash renamed, {len(removed)} CommCenter jobs removed')
+
+
+def cache_cleanup(root, jobs):
+    label = 'com.hackios.d2s.cache-cleanup'
+    source = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'd2s-cache-cleanup.sh')
+    if not os.path.isfile(source):
+        sys.exit(f'missing cache-cleanup script: {source}')
+
+    script = os.path.join(root, 'usr/local/libexec/d2s-cache-cleanup.sh')
+    os.makedirs(os.path.dirname(script), exist_ok=True)
+    shutil.copyfile(source, script)
+    os.chown(script, 0, 0)
+    os.chmod(script, 0o755)
+
+    for key, job in list(jobs.items()):
+        if job.get('Label') == label:
+            del jobs[key]
+    jobs[label] = {
+        'Label': label,
+        'ProgramArguments': ['/bin/sh', '/usr/local/libexec/d2s-cache-cleanup.sh'],
+        'RunAtLoad': True,
+        'KeepAlive': False,
+        'UserName': 'root',
+        'GroupName': 'wheel',
+        'Nice': 10,
+    }
+    print(f'launchd: installed low-space app cache cleanup ({label})')
 
 
 def containers(root):
@@ -123,10 +154,13 @@ def audio(root):
 
 
 def main():
-    if len(sys.argv) != 2 or not os.path.isdir(os.path.join(sys.argv[1], 'System/Library/xpc')):
+    if len(sys.argv) not in (2, 3) or not os.path.isdir(os.path.join(sys.argv[1], 'System/Library/xpc')):
+        sys.exit(__doc__)
+    d2s_cache_cleanup = len(sys.argv) == 3 and sys.argv[2] == '--d2s-cache-cleanup'
+    if len(sys.argv) == 3 and not d2s_cache_cleanup:
         sys.exit(__doc__)
     root = sys.argv[1]
-    launchd(root)
+    launchd(root, d2s_cache_cleanup)
     containers(root)
     activation(root)
     audio(root)

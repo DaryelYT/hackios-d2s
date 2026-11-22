@@ -34,6 +34,7 @@ This guide documents the full architecture, current progress, build system, and 
 | **Storage (UFS 3.0)** | **WORKING** | UFS controller (`0x13d60000`) recognized, mounts `sda33` (`iosroot`) read/write via custom SCSI/UFS driver. |
 | **Touchscreen** | **IMPLEMENTED; DEVICE TEST PENDING** | D2S XNU patches `0129`/`0130` add S6SY771 16-byte event handling and HSI2C timing adjustments. Touch-to-HID coordinate mapping is in place; verify taps and swipes on hardware. |
 | **Multi-Core (SMP)** | **IN PROGRESS** | Currently boots reliably on single core (`cpu0`). Multi-core bring-up via PSCI with GICv2 is under active development. |
+| **App cache cleanup** | **ADDED TO ROOTFS BUILD; DEVICE DEPLOYMENT PENDING** | A low-priority launchd job clears only `/private/var/mobile/Library/Caches` and `/private/var/folders` contents when `/private/var` has less than 1 GiB free. It leaves dyld/system caches and personal data untouched. The current `iosroot` has not been modified. |
 
 ---
 

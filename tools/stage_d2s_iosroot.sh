@@ -107,12 +107,13 @@ chown 0:0 "$MNT_ROOT/private/var/keybags/systembag.kb"
 chmod 0600 "$MNT_ROOT/private/var/keybags/systembag.kb"
 
 echo "=== 7. sweet-root-tweaks uygulaniyor (Setup bypass, SpringBoard watchdogs off) ==="
-python3 "$SCRIPT_DIR/sweet-root-tweaks.py" "$MNT_ROOT"
+python3 "$SCRIPT_DIR/sweet-root-tweaks.py" "$MNT_ROOT" --d2s-cache-cleanup
 
 echo "=== 8. Dogrulama ==="
 test -f "$MNT_ROOT/sbin/launchd"
 test -f "$MNT_ROOT/System/Library/CoreServices/SpringBoard.app/SpringBoard"
 test -f "$MNT_ROOT/System/Library/Caches/com.apple.dyld/dyld_shared_cache_arm64"
+test -f "$MNT_ROOT/usr/local/libexec/d2s-cache-cleanup.sh"
 echo "Root boyutu:"
 df -h "$MNT_ROOT"
 

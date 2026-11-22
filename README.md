@@ -18,6 +18,8 @@ This is experimental software, not a daily-use operating system. Back up the dev
 
 See [D2S_GUIDE.md](D2S_GUIDE.md) for the architecture, prerequisites, build steps, source layout, and current device status. The repository includes the D2S shim sources, boot-image tooling, device-tree files, and D2S XNU patches. The XNU source tree and a suitable patched kernel build are separate prerequisites; the guide describes the required inputs.
 
+The D2S rootfs staging scripts install a low-priority launchd job that removes only app and temporary caches when free space falls below 1 GiB. This is part of a newly staged root filesystem, not the existing boot-image release; the current device root has not been modified.
+
 ## Credits and licensing
 
 This repository is a fork of [cappedcat1710/ios-d2s](https://github.com/cappedcat1710/ios-d2s). The original repository credits [@david-42069](https://github.com/david-42069) for the Galaxy Note 10+ (`d2s`) port. The fork relationship and upstream history are retained.
