@@ -21,7 +21,7 @@ DEFAULT_CMDLINE = (
     "debug=0xc serial=3 cpus=1 keepsyms=1 -noprogress rd=ufsroot0 "
     "ufsroot=iosroot unentitled_ios_sim_launch=1 ignition_level=1 "
     "wdt_test=no_user_checkin ufsrw=1 rootrw=1 launchd_unsecure_cache=1 "
-    "wdt=-1 a5fb_noconsole=1 sweetfb_hz=15 a5keys=1 s8touch=1 "
+    "wdt=-1 a5fb_noconsole=1 sweetfb_hz=15 d2sfb_scale=1 a5keys=1 s8touch=1 "
     "sweetbattery=0 cs_enforcement_disable=1 amfi_get_out_of_my_way=1"
 )
 
@@ -38,7 +38,7 @@ def main():
                         help="Path to stock Samsung Android boot.img (supplies 2KB header)")
     parser.add_argument("--kernel", type=Path,
                         default=REPO_ROOT / "xnu_out" / "kernel.development.d2s_touch_v2",
-                        help="Path to XNU Mach-O kernel")
+                        help="Path to XNU Mach-O kernel (D2S patches 0128-0130 needed for scale/touch)")
     parser.add_argument("--dtb", type=Path, default=REPO_ROOT / "tools" / "d2s_merged.dtb",
                         help="Path to d2s_merged.dtb")
     parser.add_argument("--canvas", default="1125x2436",

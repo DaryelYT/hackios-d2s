@@ -28,16 +28,27 @@ This guide documents the full architecture, current progress, build system, and 
 | Component | Status | Details |
 | :--- | :--- | :--- |
 | **Boot Chain** | **WORKING** | S-Boot hands off to custom EL1 loader (`shim/d2s`), MMU transitions cleanly, and XNU enters `start_first_cpu`. |
-| **Display (AMOLED)** | **WORKING** | Framebuffer at `0xca000000` refreshes cleanly. Console and GUI render on physical display. |
+| **Display (AMOLED)** | **PATCHED; DEVICE TEST PENDING** | Native panel is `1440x3040` at `0xca000000`. The current test boot keeps the iPhone X `1125x2436` canvas and requests full-panel scaling with `d2sfb_scale=1`; verify after this reboot. |
 | **iOS 16 GUI / Lock Screen** | **WORKING** | Native iOS 16 Lock Screen renders with Apple red typography ("Wednesday, December 31 - 4:04"), charging icon, camera shortcut, and home bar. |
 | **Hardware Buttons (HID)** | **WORKING** | Physical Volume Up & Down trigger the on-screen Apple Volume HUD via `SweetHIDButtons`. Power button toggles display state. |
 | **Storage (UFS 3.0)** | **WORKING** | UFS controller (`0x13d60000`) recognized, mounts `sda33` (`iosroot`) read/write via custom SCSI/UFS driver. |
-| **Touchscreen** | **IN PROGRESS** | S6SY771 controller on `hsi2c_10` (`0x104b0000`). Pre-boot probe is configured; event reporting loop needs refinement. |
+| **Touchscreen** | **IMPLEMENTED; DEVICE TEST PENDING** | D2S XNU patches `0129`/`0130` add S6SY771 16-byte event handling and HSI2C timing adjustments. Touch-to-HID coordinate mapping is in place; verify taps and swipes on hardware. |
 | **Multi-Core (SMP)** | **IN PROGRESS** | Currently boots reliably on single core (`cpu0`). Multi-core bring-up via PSCI with GICv2 is under active development. |
 
 ---
 
-## 3. Repository Structure
+## 3. Best-Known Boot Image
+
+The current recommended test image is `boot_d2s_xnu_clean_singlecore.img`, built from the successful XNU CI run `44105943856` (commit `04701751`). It includes D2S patches `0125`-`0130`, uses one CPU (`cpus=1`) and full-panel scaling (`d2sfb_scale=1`), and omits the experimental Mali probe from the shim.
+
+- **Session artifact:** `files\d2s-build\boot_d2s_xnu_clean_singlecore.img`
+- **Size:** 17,168,404 bytes
+- **SHA-256:** `251419273d1ffc7ad63560930007c6ca89b66af355ae26629b7454f4300a697b`
+- **Device status:** Written to BOOT (`/dev/block/sda14`) and verified by read-back hash. The phone has not yet been rebooted to test this latest installation; display scaling and touchscreen behavior still need on-device verification.
+
+---
+
+## 4. Repository Structure
 
 ```text
 .
@@ -61,12 +72,12 @@ This guide documents the full architecture, current progress, build system, and 
 ├── xnu/
 │   └── patches/               # 124+ patches for Apple XNU (Samsung Exynos platform)
 └── xnu_out/
-    └── kernel.development.d2s_touch_v2   # Pre-compiled working XNU Mach-O kernel
+    └── kernel.development.d2s_touch_v2   # Older pre-compiled XNU kernel; lacks patches 0128-0130
 ```
 
 ---
 
-## 4. Prerequisites & Setup
+## 5. Prerequisites & Setup
 
 ### A. Host System (macOS or Linux)
 1. **AArch64 Toolchain:**
@@ -82,17 +93,19 @@ This guide documents the full architecture, current progress, build system, and 
 
 ---
 
-## 5. Build Commands
+## 6. Build Commands
 
 ### Quick One-Step Build
-To compile the shim loader, build the device tree, pack the payload, and output a flashable Samsung boot image in one command:
+The checked-in `kernel.development.d2s_touch_v2` predates the D2S scale and touch fixes. Use a kernel built with patches `0128`-`0130` to compile the shim loader, build the device tree, pack the payload, and output a flashable Samsung boot image:
 
 ```bash
 python3 tools/d2s_make_boot.py \
     --stock /path/to/stock_boot.img \
-    --kernel xnu_out/kernel.development.d2s_touch_v2 \
+    --kernel /path/to/kernel.with.d2s-patches \
+    --adt d2s.adt \
     --out boot_d2s_xnu.img
 ```
+The checked-in `d2s.adt` already has the required `1125x2436` canvas and iPhone X `/product` metadata; pass it with `--adt` to preserve both.
 
 ### Manual Step-by-Step Build
 
@@ -107,10 +120,12 @@ cd ../..
 ```
 
 #### 2. Generate the Apple Device Tree (ADT)
-SpringBoard on iOS 16 requires real iPhone canvas dimensions (`1125x2436` @ 3x for iPhone X geometry) to present the lock screen surface without layout assertions:
+SpringBoard on iOS 16 requires the iPhone X logical canvas (`1125x2436` @ 3x) to present the lock screen surface without layout assertions. Keep this logical size; the D2S framebuffer driver scales it to the Note 10+ panel (`1440x3040`):
 ```bash
-python3 tools/mkadt_d2s.py d2s.adt --canvas 1125x2436
+python3 tools/mkadt_d2s.py d2s-generated.adt --canvas 1125x2436
 ```
+The default boot argument `d2sfb_scale=1` stretches the canvas to fill the panel. Use `d2sfb_scale=2` to preserve aspect ratio with narrow side bars, or `d2sfb_scale=0` for a centered 1:1 image.
+If the optional `research/ipsw-x/d22ap.adt` source is unavailable, the generated ADT has no `/product` node; package the checked-in `d2s.adt` instead.
 
 #### 3. Pack the SWEETXNU Payload
 Combines the compiled XNU Mach-O kernel, the ADT, and boot command-line arguments:
@@ -140,7 +155,7 @@ python3 tools/d2s_mkboot.py /path/to/stock_boot.img kblob_d2s.bin /dev/null boot
 
 ---
 
-## 6. Flashing to Device
+## 7. Flashing to Device
 
 ### Method 1: Via ADB (Device in OrangeFox / TWRP)
 ```bash
@@ -157,7 +172,7 @@ fastboot reboot
 
 ---
 
-## 7. Key Architecture & Hardware Offsets (Exynos 9825)
+## 8. Key Architecture & Hardware Offsets (Exynos 9825)
 
 | Subsystem | Physical Address (PA) | Description |
 | :--- | :--- | :--- |
@@ -173,18 +188,18 @@ fastboot reboot
 
 ---
 
-## 8. Open Collaboration Tasks
+## 9. Open Collaboration Tasks
 
 ### Task A: Touchscreen Driver (`S6SY771`)
-- **Location:** `shim/d2s/touch_probe.c` and `xnu/patches/0124-dreamlte-s8.patch` (`s8ts_thread`).
-- **Goal:** Get the I2C event loop reading coordinates from `0x104b0000` and forwarding them via `sweet_hid_touch(tid, down, x, y)` into `SweetHIDTouch` (`IOHIDDigitizerEvent`).
+- **Location:** `xnu/patches/0129-d2s-s6sy771-touch.patch` and `0130-d2s-hsi2c-9820-timing.patch`.
+- **Status:** The D2S event loop reads 16-byte S6SY771 reports from `0x104b0000`, maps panel coordinates to the iPhone X canvas, and forwards them through `sweet_hid_touch` into `SweetHIDTouch`. Physical tap/swipe behavior remains to be verified.
 
 ### Task B: SMP Multi-Core Enablement
 - **Goal:** Secondary CPUs (Cortex-A75 / Mongoose M4) brought online via standard ARM PSCI `CPU_ON` calls (`0xc4000003`), configuring GICv2 CPU interface without triggering GICv3 system register faults.
 
 ---
 
-## 9. Reading Debug Logs
+## 10. Reading Debug Logs
 If the system crashes or reboots into recovery, the full early boot log from the loader and XNU is preserved in pstore memory:
 ```bash
 adb shell "cat /sys/fs/pstore/console-ramoops-0"
