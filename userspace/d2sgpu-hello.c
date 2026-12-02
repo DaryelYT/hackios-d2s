@@ -6,6 +6,8 @@
  * (D2SGPUUserClient::externalMethod). Selector: scalar in -> scalar out.
  *   0 info          -, struct out >= 40 bytes
  *   1 create        (size, flags<=3) -> (handle, gpu_va, size)     buffer, page rounded
+ *                   flags bit 0 = GPU may write (else read-only PTE 0x241 vs 0x2c1),
+ *                   bit 1 = GPU may not execute (PTE bit 54)
  *   2 destroy       (handle)
  *   3 submit        (slot 0..2, chain_va, timeout_us) -> (rc, r0, r1, r2, r3, r4)  synchronous
  *   4 log           struct in: text, printed by IOLog in the kernel log
@@ -125,7 +127,7 @@ main(void)
 	    kr, regs_out[0], regs_out[1], regs_out[2], regs_out[3]);
 
 	uint64_t in[3], out[6];
-	in[0] = 0x4000; in[1] = 0;
+	in[0] = 0x4000; in[1] = 1;            /* GPU-writable: the job stores its result here */
 	kr = call(SEL_CREATE, in, 2, out, 3);
 	uint32_t handle = (uint32_t)out[0];
 	uint64_t va = out[1], size = out[2];
