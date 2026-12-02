@@ -1,0 +1,417 @@
+diff --git a/bsd/conf/files b/bsd/conf/files
+index 851addd..ed8b66e 100644
+--- a/bsd/conf/files
++++ b/bsd/conf/files
+@@ -108,6 +108,7 @@ bsd/dev/sweet_ufs.c			standard
+ bsd/dev/a5xelte_emmc.c			standard
+ bsd/dev/a5xelte_keys.c			standard
+ bsd/dev/a5xelte_touch.c			standard
++bsd/dev/d2s_gpu.c			standard
+ bsd/dev/sweet_sample.c			standard
+ bsd/dev/sweet_keys.c			standard
+ bsd/dev/sweet_touch.c			standard
+diff --git a/bsd/dev/d2s_gpu.c b/bsd/dev/d2s_gpu.c
+new file mode 100644
+index 0000000..859abd9
+--- /dev/null
++++ b/bsd/dev/d2s_gpu.c
+@@ -0,0 +1,379 @@
++/*
++ * D2S (Galaxy Note 10+ SM-N975F, Exynos 9825) Mali-G76 MP12, kernel stage 1.
++ *
++ * The loader's GPU probe (shim/d2s/gpu_probe.c) showed on the phone that
++ * S-Boot leaves the G3D power domain on, GPU_ID reads 0x7211 (G76 r0p0),
++ * all 12 shader cores power up and a WRITE_VALUE job completes through
++ * address space 0. This repeats that from inside XNU, with XNU-owned memory:
++ *
++ *   1. check the PMU says the domain is on (never touch a powered-off block)
++ *   2. soft reset, power L2 / tiler / shader cores
++ *   3. build a 4-level Mali LPAE table that maps one 4 KiB page at GPU VA
++ *      D2SGPU_TEST_VA, in physically contiguous kernel memory that the CPU
++ *      reaches through a non-cacheable (write-combined) alias
++ *   4. run one WRITE_VALUE job on slot 0 / AS0 and poll for completion
++ *
++ * Everything is polled; no interrupt is unmasked. Results are printed with
++ * the "D2S GPU:" prefix (persistent console log). Boot-arg d2sgpu=0 skips it.
++ * Stage 2 (a user client for job submission) builds on d2s_gpu_* below.
++ */
++#if defined(ARM64_BOARD_CONFIG_A5XELTE)
++#include <sys/param.h>
++#include <sys/systm.h>
++#include <kern/clock.h>
++#include <kern/thread.h>
++#include <kern/sched_prim.h>
++#include <machine/machine_routines.h>
++#include <arm/caches_internal.h>
++#include <vm/pmap.h>
++#include <vm/vm_kern.h>
++#include <pexpert/pexpert.h>
++#include <pexpert/arm64/board_config.h>
++
++void d2s_gpu_probe(void);
++
++#if defined(D2S)
++extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
++extern vm_offset_t ml_io_map_wcomb(vm_offset_t, vm_size_t);
++extern ppnum_t pmap_find_phys(pmap_t pmap, addr64_t va);
++
++#define D2SGPU_PMU_PA           0x15860000UL
++#define D2SGPU_PMU_SIZE         0x4000UL
++#define EG3D_STATUS             0x2104
++#define G3D_STATUS              0x2384
++
++#define D2SGPU_MALI_PA          0x18500000UL
++#define D2SGPU_MALI_SIZE        0x4000UL
++
++/* Mali registers (panfrost_regs.h / kbase) */
++#define GPU_ID                  0x000
++#define L2_FEATURES             0x004
++#define TILER_FEATURES          0x00c
++#define MEM_FEATURES            0x010
++#define MMU_FEATURES            0x014
++#define AS_PRESENT              0x018
++#define JS_PRESENT              0x01c
++#define GPU_IRQ_RAWSTAT         0x020
++#define GPU_IRQ_CLEAR           0x024
++#define GPU_IRQ_MASK            0x028
++#define GPU_COMMAND             0x030
++#define GPU_STATUS              0x034
++#define GPU_FAULTSTATUS         0x03c
++#define SHADER_PRESENT_LO       0x100
++#define SHADER_PRESENT_HI       0x104
++#define TILER_PRESENT_LO        0x110
++#define L2_PRESENT_LO           0x120
++#define SHADER_READY_LO         0x140
++#define TILER_READY_LO          0x150
++#define L2_READY_LO             0x160
++#define SHADER_PWRON_LO         0x180
++#define TILER_PWRON_LO          0x190
++#define L2_PWRON_LO             0x1a0
++#define GPU_CMD_SOFT_RESET      0x01
++#define GPU_IRQ_RESET_DONE      (1u << 8)
++
++#define JOB_INT_RAWSTAT         0x1000
++#define JOB_INT_CLEAR           0x1004
++#define JOB_INT_MASK            0x1008
++#define JS_BASE(n)              (0x1800 + 0x80 * (n))
++#define JS_HEAD_LO              0x00
++#define JS_HEAD_HI              0x04
++#define JS_STATUS               0x24
++#define JS_HEAD_NEXT_LO         0x40
++#define JS_HEAD_NEXT_HI         0x44
++#define JS_AFFINITY_NEXT_LO     0x50
++#define JS_AFFINITY_NEXT_HI     0x54
++#define JS_CONFIG_NEXT          0x58
++#define JS_COMMAND_NEXT         0x60
++#define JS_CMD_START            1
++#define JS_CFG_START_FLUSH_CI   (3u << 8)
++#define JS_CFG_END_FLUSH_CI     (3u << 12)
++#define JS_CFG_THREAD_PRI(n)    ((n) << 16)
++
++#define MMU_INT_RAWSTAT         0x2000
++#define MMU_INT_CLEAR           0x2004
++#define MMU_INT_MASK            0x2008
++#define AS_BASE(n)              (0x2400 + 0x40 * (n))
++#define AS_TRANSTAB_LO          0x00
++#define AS_TRANSTAB_HI          0x04
++#define AS_MEMATTR_LO           0x08
++#define AS_MEMATTR_HI           0x0c
++#define AS_COMMAND              0x18
++#define AS_FAULTSTATUS          0x1c
++#define AS_FAULTADDR_LO         0x20
++#define AS_FAULTADDR_HI         0x24
++#define AS_STATUS               0x28
++#define AS_CMD_UPDATE           1
++#define AS_CMD_FLUSH_MEM        4
++#define AS_STATUS_ACTIVE        1
++
++/* Mali LPAE (io-pgtable-arm ARM_MALI_LPAE): 4 levels of 4 KiB tables,
++ * table entries type 3, leaves type 1 at every level, stage-2 style
++ * read/write bits, attribute index 0, outer shareable, no access flag
++ * (io-pgtable-arm leaves AF clear for this format). */
++#define MPTE_TABLE              3ull
++#define MPTE_LEAF               1ull
++#define MPTE_RW                 ((1ull << 6) | (1ull << 7))
++#define MPTE_SH_OS              (2ull << 8)
++#define TRANSTAB_FLAGS          ((1u << 2) | 3u)        /* READ_INNER | ADRMODE_TABLE */
++#define MEMATTR_LO_VAL          (0x88u | 0x8du << 8 | 0x88u << 16)
++
++#define MPAGE                   4096u
++#define D2SGPU_TEST_VA          0x0000000010000000ull   /* 256 MiB */
++#define D2SGPU_POOL_SIZE        (64u * 1024u)           /* 16 Mali pages */
++
++struct d2s_gpu {
++	vm_offset_t regs, pmu;
++	vm_offset_t pool_cached;        /* kmem_alloc_contig, cacheable alias */
++	volatile uint8_t *pool;         /* non-cacheable alias of the same pages */
++	uint64_t pool_pa;
++	uint64_t shader_mask;
++	uint32_t l2_mask, tiler_mask;
++	int ready;
++};
++static struct d2s_gpu dg;
++
++static inline uint32_t
++gr(uint32_t off)
++{
++	return *(volatile uint32_t *)(dg.regs + off);
++}
++
++static inline void
++gw(uint32_t off, uint32_t v)
++{
++	*(volatile uint32_t *)(dg.regs + off) = v;
++	__asm__ volatile ("dsb sy" ::: "memory");
++}
++
++static inline uint32_t
++pmu_rd(uint32_t off)
++{
++	return *(volatile uint32_t *)(dg.pmu + off);
++}
++
++/* Poll until (reg & mask) == want, up to usec microseconds. */
++static int
++gwait(uint32_t off, uint32_t mask, uint32_t want, uint32_t usec)
++{
++	for (uint32_t t = 0; t < usec; t += 10) {
++		if ((gr(off) & mask) == want) {
++			return 0;
++		}
++		delay(10);
++	}
++	return (gr(off) & mask) == want ? 0 : -1;
++}
++
++/* Page n of the pool: CPU pointer (non-cacheable) and physical address. */
++static inline volatile uint64_t *
++pool_page(unsigned n)
++{
++	return (volatile uint64_t *)(dg.pool + (size_t)n * MPAGE);
++}
++
++static inline uint64_t
++pool_pa(unsigned n)
++{
++	return dg.pool_pa + (uint64_t)n * MPAGE;
++}
++
++static int
++d2s_gpu_pool_init(void)
++{
++	if (kmem_alloc_contig(kernel_map, &dg.pool_cached, D2SGPU_POOL_SIZE, PAGE_MASK, 0, 0,
++	    KMA_DATA | KMA_ZERO | KMA_PERMANENT, VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
++		printf("D2S GPU: no contiguous memory for the GPU pool\n");
++		return -1;
++	}
++	ppnum_t pn = pmap_find_phys(kernel_pmap, (addr64_t)dg.pool_cached);
++	if (!pn) {
++		printf("D2S GPU: pool has no physical page\n");
++		return -1;
++	}
++	dg.pool_pa = ptoa_64(pn);
++	/* the zero fill went through the cacheable alias: push it to memory
++	 * before the non-cacheable alias and the GPU look at it */
++	flush_dcache64((addr64_t)dg.pool_cached, D2SGPU_POOL_SIZE, FALSE);
++	dg.pool = (volatile uint8_t *)ml_io_map_wcomb((vm_offset_t)dg.pool_pa, D2SGPU_POOL_SIZE);
++	if (!dg.pool) {
++		printf("D2S GPU: no non-cacheable mapping for the pool\n");
++		return -1;
++	}
++	printf("D2S GPU: pool %u KiB at PA 0x%llx\n", D2SGPU_POOL_SIZE >> 10, dg.pool_pa);
++	return 0;
++}
++
++static uint32_t
++power_group(uint32_t pwron, uint32_t ready, uint64_t mask)
++{
++	gw(pwron, (uint32_t)mask);
++	gw(pwron + 4, (uint32_t)(mask >> 32));
++	(void)gwait(ready, (uint32_t)mask, (uint32_t)mask, 20000);
++	return gr(ready);
++}
++
++static int
++d2s_gpu_reset_and_power(void)
++{
++	gw(GPU_IRQ_MASK, 0);
++	gw(GPU_IRQ_CLEAR, 0xffffffffu);
++	gw(GPU_COMMAND, GPU_CMD_SOFT_RESET);
++	if (gwait(GPU_IRQ_RAWSTAT, GPU_IRQ_RESET_DONE, GPU_IRQ_RESET_DONE, 100000)) {
++		printf("D2S GPU: soft reset did not complete (rawstat %#x status %#x)\n",
++		    gr(GPU_IRQ_RAWSTAT), gr(GPU_STATUS));
++		return -1;
++	}
++	gw(GPU_IRQ_CLEAR, 0xffffffffu);
++
++	dg.l2_mask = gr(L2_PRESENT_LO);
++	dg.tiler_mask = gr(TILER_PRESENT_LO);
++	dg.shader_mask = (uint64_t)gr(SHADER_PRESENT_HI) << 32 | gr(SHADER_PRESENT_LO);
++	uint32_t l2 = power_group(L2_PWRON_LO, L2_READY_LO, dg.l2_mask);
++	uint32_t ti = power_group(TILER_PWRON_LO, TILER_READY_LO, dg.tiler_mask);
++	uint32_t sh = power_group(SHADER_PWRON_LO, SHADER_READY_LO, dg.shader_mask);
++	printf("D2S GPU: reset OK; ready l2 %#x/%#x tiler %#x/%#x shader %#x/%#llx\n",
++	    l2, dg.l2_mask, ti, dg.tiler_mask, sh, dg.shader_mask);
++	if ((l2 & dg.l2_mask) != dg.l2_mask || (ti & dg.tiler_mask) != dg.tiler_mask ||
++	    (sh & (uint32_t)dg.shader_mask) != (uint32_t)dg.shader_mask) {
++		printf("D2S GPU: not every core group reported ready\n");
++		return -1;
++	}
++	return 0;
++}
++
++/*
++ * Pool layout for the stage 1 test:
++ *   page 0..3  L0..L3 tables, page 4 job + result page.
++ * GPU VA D2SGPU_TEST_VA -> page 4.
++ */
++static int
++d2s_gpu_setup_as0(void)
++{
++	volatile uint64_t *l0 = pool_page(0), *l1 = pool_page(1), *l2 = pool_page(2), *l3 = pool_page(3);
++	uint64_t va = D2SGPU_TEST_VA;
++
++	l0[(va >> 39) & 0x1ff] = pool_pa(1) | MPTE_TABLE;
++	l1[(va >> 30) & 0x1ff] = pool_pa(2) | MPTE_TABLE;
++	l2[(va >> 21) & 0x1ff] = pool_pa(3) | MPTE_TABLE;
++	l3[(va >> 12) & 0x1ff] = pool_pa(4) | MPTE_LEAF | MPTE_RW | MPTE_SH_OS;
++	__asm__ volatile ("dsb sy" ::: "memory");
++
++	gw(MMU_INT_MASK, 0);
++	gw(MMU_INT_CLEAR, 0xffffffffu);
++	if (gwait(AS_BASE(0) + AS_STATUS, AS_STATUS_ACTIVE, 0, 100000)) {
++		printf("D2S GPU: AS0 busy before setup\n");
++		return -1;
++	}
++	uint64_t tt = pool_pa(0) | TRANSTAB_FLAGS;
++	gw(AS_BASE(0) + AS_TRANSTAB_LO, (uint32_t)tt);
++	gw(AS_BASE(0) + AS_TRANSTAB_HI, (uint32_t)(tt >> 32));
++	gw(AS_BASE(0) + AS_MEMATTR_LO, MEMATTR_LO_VAL);
++	gw(AS_BASE(0) + AS_MEMATTR_HI, 0);
++	gw(AS_BASE(0) + AS_COMMAND, AS_CMD_UPDATE);
++	if (gwait(AS_BASE(0) + AS_STATUS, AS_STATUS_ACTIVE, 0, 100000)) {
++		printf("D2S GPU: AS0 update did not finish\n");
++		return -1;
++	}
++	return 0;
++}
++
++static int
++d2s_gpu_write_value_test(void)
++{
++	volatile uint32_t *job = (volatile uint32_t *)pool_page(4);
++	uint64_t job_va = D2SGPU_TEST_VA, result_va = D2SGPU_TEST_VA + 0x100;
++
++	for (unsigned i = 0; i < MPAGE / 4; i++) {
++		job[i] = 0;
++	}
++	job[4] = 1u | 2u << 1 | 1u << 16;       /* is_64b, type WRITE_VALUE, index 1 */
++	job[8] = (uint32_t)result_va;
++	job[9] = (uint32_t)(result_va >> 32);
++	job[10] = 6;                            /* immediate 32 */
++	job[12] = 0x0D25C0DEu;
++	job[0x100 / 4] = 0x11111111u;
++	__asm__ volatile ("dsb sy" ::: "memory");
++
++	gw(JOB_INT_MASK, 0);
++	gw(JOB_INT_CLEAR, 0xffffffffu);
++	gw(JS_BASE(0) + JS_HEAD_NEXT_LO, (uint32_t)job_va);
++	gw(JS_BASE(0) + JS_HEAD_NEXT_HI, (uint32_t)(job_va >> 32));
++	gw(JS_BASE(0) + JS_AFFINITY_NEXT_LO, (uint32_t)dg.shader_mask);
++	gw(JS_BASE(0) + JS_AFFINITY_NEXT_HI, (uint32_t)(dg.shader_mask >> 32));
++	gw(JS_BASE(0) + JS_CONFIG_NEXT, 0 /* AS0 */ | JS_CFG_THREAD_PRI(8) |
++	    JS_CFG_START_FLUSH_CI | JS_CFG_END_FLUSH_CI);
++	uint64_t t0 = mach_absolute_time();
++	gw(JS_BASE(0) + JS_COMMAND_NEXT, JS_CMD_START);
++
++	uint32_t raw = 0;
++	for (int i = 0; i < 10000 && !((raw = gr(JOB_INT_RAWSTAT)) & 0x10001u); i++) {
++		delay(10);
++	}
++	uint64_t ns;
++	absolutetime_to_nanoseconds(mach_absolute_time() - t0, &ns);
++	uint32_t result = job[0x100 / 4];
++	printf("D2S GPU: job rawstat %#x js_status %#x in %llu us; mmu rawstat %#x fault %#x @0x%llx; "
++	    "header exception %#x result %#x\n",
++	    raw, gr(JS_BASE(0) + JS_STATUS), ns / 1000, gr(MMU_INT_RAWSTAT),
++	    gr(AS_BASE(0) + AS_FAULTSTATUS),
++	    (uint64_t)gr(AS_BASE(0) + AS_FAULTADDR_HI) << 32 | gr(AS_BASE(0) + AS_FAULTADDR_LO),
++	    job[0], result);
++	gw(JOB_INT_CLEAR, 0xffffffffu);
++	gw(MMU_INT_CLEAR, 0xffffffffu);
++	if (result == 0x0D25C0DEu) {
++		printf("D2S GPU: STAGE 1 OK - XNU ran a job on the Mali-G76 through its own page tables\n");
++		return 0;
++	}
++	printf("D2S GPU: STAGE 1 FAILED (%s)\n",
++	    (raw & 0x10000u) ? "job slot error" : !(raw & 1u) ? "no completion in 100 ms" : "wrong value");
++	return -1;
++}
++
++void
++d2s_gpu_probe(void)
++{
++	uint32_t on = 1;
++	PE_parse_boot_argn("d2sgpu", &on, sizeof(on));
++	if (!on) {
++		printf("D2S GPU: disabled (d2sgpu=0)\n");
++		return;
++	}
++	dg.pmu = ml_io_map(D2SGPU_PMU_PA, D2SGPU_PMU_SIZE);
++	if (!dg.pmu) {
++		printf("D2S GPU: PMU mapping failed\n");
++		return;
++	}
++	uint32_t eg3d = pmu_rd(EG3D_STATUS), g3d = pmu_rd(G3D_STATUS);
++	printf("D2S GPU: PMU embedded_g3d status %#x g3d status %#x\n", eg3d, g3d);
++	if (!(eg3d & 1) || !(g3d & 1)) {
++		printf("D2S GPU: G3D power domain is off, not touching the GPU\n");
++		return;
++	}
++	dg.regs = ml_io_map(D2SGPU_MALI_PA, D2SGPU_MALI_SIZE);
++	if (!dg.regs) {
++		printf("D2S GPU: Mali mapping failed\n");
++		return;
++	}
++	uint32_t id = gr(GPU_ID);
++	printf("D2S GPU: GPU_ID %#x (product %#x r%up%u) l2 %#x tiler %#x mem %#x mmu %#x as %#x js %#x\n",
++	    id, id >> 16, (id >> 12) & 0xf, (id >> 4) & 0xff, gr(L2_FEATURES), gr(TILER_FEATURES),
++	    gr(MEM_FEATURES), gr(MMU_FEATURES), gr(AS_PRESENT), gr(JS_PRESENT));
++	if ((id >> 16) != 0x7211) {
++		printf("D2S GPU: not a Mali-G76, stopping\n");
++		return;
++	}
++	if (d2s_gpu_reset_and_power() || d2s_gpu_pool_init() || d2s_gpu_setup_as0()) {
++		return;
++	}
++	if (d2s_gpu_write_value_test() == 0) {
++		dg.ready = 1;
++	}
++}
++#else
++void
++d2s_gpu_probe(void)
++{
++}
++#endif /* D2S */
++#endif /* ARM64_BOARD_CONFIG_A5XELTE */
+diff --git a/iokit/bsddev/IOKitBSDInit.cpp b/iokit/bsddev/IOKitBSDInit.cpp
+index b6ba676..d839938 100644
+--- a/iokit/bsddev/IOKitBSDInit.cpp
++++ b/iokit/bsddev/IOKitBSDInit.cpp
+@@ -71,6 +71,7 @@ extern boolean_t cpuid_vmm_present(void);
+ extern void a5xelte_emmc_probe(void);
+ extern void a5xelte_keys_init(void);
+ extern void a5xelte_touch_probe(void);
++extern void d2s_gpu_probe(void);
+ #endif
+ 
+ #define ROUNDUP(a, b) (((a) + ((b) - 1)) & (~((b) - 1)))
+@@ -774,6 +775,7 @@ IOFindBSDRoot( char * rootName, unsigned int rootNameSize,
+ #if defined(ARM64_BOARD_CONFIG_A5XELTE)
+ 	a5xelte_keys_init();
+ 	a5xelte_touch_probe();
++	d2s_gpu_probe();
+ 	{
+ 	uint32_t emmcprobe = 0;
+ 	PE_parse_boot_argn("emmcprobe", &emmcprobe, sizeof(emmcprobe));
