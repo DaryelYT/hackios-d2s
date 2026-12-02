@@ -61,11 +61,13 @@ say(const char *fmt, ...)
 	va_start(ap, fmt);
 	vsnprintf(buf, sizeof(buf), fmt, ap);
 	va_end(ap);
-	printf("%s\n", buf);
-	fflush(stdout);
+	kern_return_t lk = -1;
 	if (conn) {
-		(void)IOConnectCallMethod(conn, SEL_LOG, NULL, 0, buf, strlen(buf) + 1, NULL, NULL, NULL, NULL);
+		lk = IOConnectCallMethod(conn, SEL_LOG, NULL, 0, buf, strlen(buf) + 1, NULL, NULL, NULL, NULL);
 	}
+	/* stdout is /dev/console (launchd job), which the kernel's persistent log keeps too */
+	printf("%s [log kr %#x]\n", buf, lk);
+	fflush(stdout);
 }
 
 static kern_return_t
@@ -94,6 +96,9 @@ int
 main(void)
 {
 	io_service_t svc = 0;
+	setvbuf(stdout, NULL, _IOLBF, 0);
+	printf("D2S HELLO: start, waiting 30 s for the boot to settle\n");
+	sleep(30);
 	for (int i = 0; i < 120 && !svc; i++) {
 		svc = IOServiceGetMatchingService(MACH_PORT_NULL, IOServiceMatching("D2SGPU"));
 		if (!svc) {
